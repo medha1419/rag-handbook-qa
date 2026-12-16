@@ -1,110 +1,203 @@
 """
-load_clean.py — Load the employee handbook PDF and clean it for chunking.
+load_clean.py — Stage 1 of ingestion: PDF -> clean page text.
 
-Output: a list of page records
-    {"page": int, "text": str}
-saved to data/pages.json, so chunking can keep page numbers for citations.
+Steps (see artifacts/architecture.md, component diagram):
+  1. Load every page with PyMuPDF, keeping page numbers.
+  2. Find tables, turn each row into a "Header: value" sentence, and put the
+     sentence where the table was (plain text extraction scrambles tables).
+  3. Remove the repeated page header/footer, the table-of-contents page and
+     the cover page.
+  4. Repair line breaks and whitespace.
+
+Output: data/pages.json  ->  [{"page": 17, "text": "..."}, ...]
 
 Usage:
-    python src/load_clean.py data/handbook.pdf --inspect   # look before you clean
-    python src/load_clean.py data/handbook.pdf             # clean and save
+    python src/load_clean.py                 # clean data/handbook.pdf
+    python src/load_clean.py --inspect       # print raw pages + detected header
 """
 import argparse
 import json
 import re
 from collections import Counter
+from pathlib import Path
 
 import pymupdf  # pip install pymupdf
 
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PDF = ROOT / "data" / "handbook.pdf"
+DEFAULT_OUT = ROOT / "data" / "pages.json"
 
-# ---------- 1. Load ----------
+SKIP_PAGES = {1}                # cover page: title + version table, no policy content
+FORM_EMPTY_RATIO = 0.5          # a table with more empty cells than this is a blank form
+
+
+# ---------- 1. Tables -> sentences ----------
+def _clean_cell(c):
+    return re.sub(r"\s+", " ", c or "").strip()
+
+
+def _dedupe(row):
+    """Merged cells come back as repeated/empty cells: drop empties and repeats."""
+    out = []
+    for c in row:
+        if c and (not out or c != out[-1]):
+            out.append(c)
+    return out
+
+
+def table_to_sentences(rows, header=None):
+    """
+    rows   : list of rows (list of cell strings) from PyMuPDF
+    header : header carried over from the previous page, for tables split across pages
+    Returns (text, header_used, is_form).
+
+    Example:  header ['', 'Domestic', 'International'], row ['VP and above', 'Business', 'Business']
+              -> "VP and above — Domestic: Business; International: Business"
+    """
+    rows = [[_clean_cell(c) for c in r] for r in rows]
+    cells = [c for r in rows for c in r]
+    if not cells or sum(1 for c in cells if not c) / len(cells) > FORM_EMPTY_RATIO:
+        return "", header, True                       # blank form -> drop
+
+    if header is None:                                # first row is the header
+        header, rows = rows[0], rows[1:]
+
+    # Drop serial-number columns ("S. No." -> 1., 2., 3.): they add noise, not meaning.
+    serial = {j for j in range(len(header))
+              if all(re.fullmatch(r"\d+\.?|No\.?", r[j]) for r in rows if j < len(r) and r[j])
+              and any(j < len(r) and r[j] for r in rows)}
+    header = ["" if j in serial else h for j, h in enumerate(header)]
+    rows = [["" if j in serial else c for j, c in enumerate(r)] for r in rows]
+
+    lines = []
+    for r in rows:
+        if sum(1 for c in r if c) < 2:                # empty row or a header fragment
+            continue
+        label = r[0] if not header[0] else None       # header like ['', 'Domestic', ...]: first cell is a row label
+        pairs = []
+        for h, v in zip(header, r):
+            if not v or (label and v == label):
+                continue
+            pairs.append(f"{h}: {v}" if h else v)
+        pairs = _dedupe(pairs)
+        lines.append((f"{label} — " if label else "") + "; ".join(pairs) + ".")
+    return "\n".join(lines), header, False
+
+
+# ---------- 2. Load pages (text blocks + tables, in reading order) ----------
 def load_pages(pdf_path):
-    """Return a list of (page_number, raw_text). Page numbers start at 1."""
+    """Return [(page_number, text)] with each table replaced by its sentences."""
     doc = pymupdf.open(pdf_path)
-    # sort=True reads blocks top-to-bottom, left-to-right (helps 2-column layouts)
-    return [(i + 1, page.get_text("text", sort=True)) for i, page in enumerate(doc)]
+    pages, carried_header = [], None
+    for i, page in enumerate(doc):
+        tables = page.find_tables().tables
+        boxes = [pymupdf.Rect(t.bbox) for t in tables]
+
+        items = []  # (y position, text)
+        for x0, y0, x1, y1, text, *_ in page.get_text("blocks", sort=True):
+            r = pymupdf.Rect(x0, y0, x1, y1)
+            if not any(b.intersects(r) for b in boxes):     # skip text that belongs to a table
+                items.append((y0, text))
+
+        for t in tables:
+            rows = t.extract()
+            # A table that starts at the very top of a page and has the same number of
+            # columns as the previous page's last table is its continuation (p.19 -> p.20).
+            continues = (carried_header is not None and t.bbox[1] < 100
+                         and len(rows[0]) == len(carried_header))
+            text, header, is_form = table_to_sentences(rows, carried_header if continues else None)
+            carried_header = None if is_form else header
+            if text:
+                items.append((t.bbox[1], "\n" + text + "\n"))
+        if not tables:
+            carried_header = None
+
+        items.sort(key=lambda it: it[0])
+        pages.append((i + 1, "\n".join(t for _, t in items)))
+    return pages
 
 
-# ---------- 2. Find repeated headers/footers ----------
+# ---------- 3. Repeated header/footer, TOC ----------
+def _mask(line):
+    return re.sub(r"\d+", "#", line)
+
+
 def find_repeated_lines(pages, edge_lines=3, min_ratio=0.5):
-    """
-    A line that appears in the top/bottom `edge_lines` of at least `min_ratio`
-    of all pages is a header or footer (e.g. "BOLD Employee Handbook | Confidential").
-    Digits are masked so "Page 3" and "Page 4" count as the same line.
-    """
+    """Lines in the top/bottom `edge_lines` of >= min_ratio of pages are header/footer
+    (here: the letter-spaced 'I n t e r n a l  u s e  o n l y ...' and 'N | P a g e')."""
     counter = Counter()
     for _, text in pages:
         lines = [l.strip() for l in text.splitlines() if l.strip()]
-        edges = lines[:edge_lines] + lines[-edge_lines:]
-        counter.update({re.sub(r"\d+", "#", l) for l in edges})
+        counter.update({_mask(l) for l in lines[:edge_lines] + lines[-edge_lines:]})
     threshold = max(2, int(len(pages) * min_ratio))
     return {line for line, n in counter.items() if n >= threshold}
 
 
-# ---------- 3. Clean one page ----------
+TOC_LINE = re.compile(r"\.{4,}\s*\d+\s*$")             # "SHIFT POLICY ........ 17"
 PAGE_NUM = re.compile(r"^\s*(page\s*)?\d+(\s*(of|/)\s*\d+)?\s*$", re.I)
-TOC_LINE = re.compile(r"\.{4,}\s*\d+\s*$")          # "Leave Policy ........ 12"
 BULLET = re.compile(r"^\s*[•●▪◦■·\-–]\s*")
 
 
+def is_toc_page(text):
+    lines = [l for l in text.splitlines() if l.strip()]
+    return bool(lines) and sum(bool(TOC_LINE.search(l)) for l in lines) / len(lines) > 0.4
+
+
+def read_toc_headings(pdf_path):
+    """The section titles listed in the table of contents (used by the chunker)."""
+    for _, text in load_pages(pdf_path):
+        if is_toc_page(text):
+            return [re.sub(r"\s*\.{3,}.*", "", l).strip()
+                    for l in text.splitlines() if TOC_LINE.search(l)]
+    return []
+
+
+# ---------- 4. Clean one page ----------
 def clean_page(text, repeated):
     out = []
     for line in text.splitlines():
         s = line.strip()
         if not s:
-            out.append("")                            # keep blank = paragraph break
+            out.append("")
             continue
-        if re.sub(r"\d+", "#", s) in repeated:        # header / footer
+        if _mask(s) in repeated or PAGE_NUM.match(s):
             continue
-        if PAGE_NUM.match(s):                         # bare page number
-            continue
-        s = BULLET.sub("- ", s)                       # normalise bullets
-        out.append(s)
-
+        out.append(BULLET.sub("- ", s))
     text = "\n".join(out)
-    text = text.replace("­", "")                 # soft hyphens
-    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)      # re-join hyphenated words
-    # Join lines broken mid-sentence: a line not ending in . : ; ? ! and the next
-    # line starting lowercase belong to the same sentence.
-    text = re.sub(r"(?<![.:;?!])\n(?=[a-z0-9(])", " ", text)
-    text = re.sub(r"[ \t]+", " ", text)               # collapse spaces
-    text = re.sub(r"\n{3,}", "\n\n", text)            # collapse blank lines
+    text = text.replace("­", "")                          # soft hyphens
+    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)               # re-join hyphenated words
+    text = re.sub(r"(?<![.:;?!])\n(?=[a-z0-9(])", " ", text)   # join lines broken mid-sentence
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
-def is_toc_page(text):
-    """A page where most lines look like 'Title ..... 12' is a table of contents."""
-    lines = [l for l in text.splitlines() if l.strip()]
-    return bool(lines) and sum(bool(TOC_LINE.search(l)) for l in lines) / len(lines) > 0.4
-
-
-# ---------- 4. Pipeline ----------
-def load_and_clean(pdf_path):
+# ---------- Pipeline ----------
+def load_and_clean(pdf_path=DEFAULT_PDF):
     pages = load_pages(pdf_path)
     repeated = find_repeated_lines(pages)
     records = []
     for num, raw in pages:
-        if is_toc_page(raw):
+        if num in SKIP_PAGES or is_toc_page(raw):
             continue
         text = clean_page(raw, repeated)
-        if len(text) > 50:                            # drop near-empty pages (covers, dividers)
+        if len(text) > 50:
             records.append({"page": num, "text": text})
     return records, repeated
 
 
 def inspect(pdf_path, n=3):
-    """Print raw text of the first n pages and the detected headers/footers."""
     pages = load_pages(pdf_path)
     print(f"{len(pages)} pages\n")
     for num, raw in pages[:n]:
         print(f"===== RAW PAGE {num} =====\n{raw[:1500]}\n")
-    print("Detected repeated header/footer lines:", find_repeated_lines(pages))
+    print("Detected header/footer lines:", find_repeated_lines(pages))
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("pdf")
-    ap.add_argument("--out", default="data/pages.json")
+    ap.add_argument("pdf", nargs="?", default=str(DEFAULT_PDF))
+    ap.add_argument("--out", default=str(DEFAULT_OUT))
     ap.add_argument("--inspect", action="store_true")
     args = ap.parse_args()
 
@@ -112,7 +205,7 @@ if __name__ == "__main__":
         inspect(args.pdf)
     else:
         records, repeated = load_and_clean(args.pdf)
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(records, f, indent=2, ensure_ascii=False)
-        chars = sum(len(r["text"]) for r in records)
-        print(f"Kept {len(records)} pages, {chars:,} chars. Removed headers/footers: {repeated}")
+        Path(args.out).write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
+        words = sum(len(r["text"].split()) for r in records)
+        print(f"Kept {len(records)} pages, {words:,} words -> {args.out}")
+        print(f"Removed header/footer lines: {repeated}")
