@@ -1,6 +1,6 @@
 # System Architecture — Q&A on BOLD Employee Handbook (RAG)
 
-Source document: *Employee Handbook v2025-26* — 54 pages, ~17,800 words, 32 TOC entries (29 policy sections + 3 group titles), 6 pages with tables. After cleaning: 52 pages, ~16,800 words, 138 chunks.
+Source document: *Employee Handbook v2025-26* — 54 pages, ~17,800 words, 32 TOC entries (29 policy sections + 3 group titles), 6 pages with tables. After cleaning: 52 pages, ~17,250 words, ~131 chunks (the exact count can differ by a few between PyMuPDF versions).
 
 | # | Diagram | Answers the question |
 |---|---|---|
@@ -20,11 +20,11 @@ flowchart TB
         PDF[/"Employee Handbook<br/>v2025-26 PDF, 54 pages"/] --> LOAD["Loader<br/>PyMuPDF text +<br/>find_tables()"]
         LOAD --> CLEAN["Cleaner<br/>drop page header/footer,<br/>TOC page, cover table"]
         CLEAN --> TAB["Table converter<br/>rows → 'Header: value'<br/>sentences"]
-        TAB --> SPLIT["Section-aware chunker<br/>32 TOC headings,<br/>≤180 words, 30 overlap"]
+        TAB --> SPLIT["Section-aware chunker<br/>32 TOC headings,<br/>≤180 words, cut only<br/>between lines"]
         SPLIT --> EMB1["Embedding model<br/>A: all-MiniLM-L6-v2<br/>B: bge-small-en-v1.5"]
     end
 
-    EMB1 --> VS[("FAISS IndexFlatIP x 2<br/>138 vectors each<br/>+ chunks.json")]
+    EMB1 --> VS[("FAISS IndexFlatIP x 2<br/>~131 vectors each<br/>+ chunks.json")]
 
     subgraph QRY["② Online query — generate(query, model) (rag.py)"]
         direction LR
@@ -55,15 +55,15 @@ flowchart TB
 flowchart TD
     A(["Cleaned text, 52 pages<br/>(cover + TOC removed)"]) --> B["Split on the 32 TOC headings<br/>→ 29 policy sections<br/>(3 are group titles only)"]
     B --> C{"Section ≤ 180 words?"}
-    C -- "yes (10 sections)" --> D["Keep whole section<br/>as one chunk"]
-    C -- "no (19 sections)" --> E["Split at numbered clauses<br/>'1.', '4.1', 'a.'"]
+    C -- "yes (11 sections)" --> D["Keep whole section<br/>as one chunk"]
+    C -- "no (18 sections)" --> E["Split at numbered clauses<br/>'1.', '4.1', 'a.'"]
     E --> F{"Clause ≤ 180 words?"}
     F -- yes --> G["Pack consecutive clauses<br/>into chunks ≤ 180 words"]
-    F -- no --> H["Sliding window:<br/>180 words, 30 overlap"]
+    F -- no --> H["Split between lines<br/>(never mid-line):<br/>≤180 words each"]
     D --> I["Prefix every chunk with<br/>'[SECTION TITLE] p.N'"]
     G --> I
     H --> I
-    I --> J(["138 chunks → chunks.json"])
+    I --> J(["Neighbours share ≤30 words<br/>of whole lines<br/>→ ~131 chunks → chunks.json"])
 ```
 
 ---
@@ -160,11 +160,11 @@ classDiagram
 |---|---|---|
 | Loader | PyMuPDF + `find_tables()` | The PDF is born-digital (exported from Word), so no OCR is needed. 6 pages contain tables. |
 | Cleaning | Remove repeated header, TOC page, cover table | Every page carries a letter-spaced header ("I n t e r n a l  u s e  o n l y …"). Without removal it appears in every chunk. The TOC page lists every section title, so it would match almost every query while containing no answers. |
-| Tables | Convert each row to "Header: value" text; drop blank forms | Plain text extraction scrambles tables (e.g. shift allowance, travel booking deadlines, travel class by rank). Facts in these tables are likely test questions. The travel request form on p.26 is an empty template and is dropped. The air-travel class table starts on p.19 and continues on p.20, so its header is carried over to the p.20 rows. Serial-number columns are dropped. |
+| Tables | Convert each row to "Header: value" text; drop blank forms | Plain text extraction scrambles tables (e.g. shift allowance, travel booking deadlines, travel class by rank). Facts in these tables are likely test questions. The travel request form on p.26 is an empty template and is dropped. The air-travel class table starts on p.19 and continues on p.20, so its header is carried over to the p.20 rows. Serial-number columns are dropped. Table text is removed line by line, not block by block: PyMuPDF can merge a table and the paragraphs after it into one block, and dropping whole blocks lost ~470 words on pp.19-20 in an earlier version. |
 | Chunk boundaries | Section first (32 TOC headings), then numbered clauses | Section lengths vary from 61 to 2,603 words (median 266). One fixed window would cut short policies in half and mix two policies in one chunk. Policies are written as numbered clauses, which are natural break points. |
-| Chunk size | ≤180 words (~240 tokens), 30-word overlap | `all-MiniLM-L6-v2` silently truncates input beyond 256 tokens. 180 words keeps every chunk under that limit, so the A/B comparison uses identical chunks for both models. The overlap keeps a rule intact when it crosses a boundary. |
+| Chunk size | ≤180 words (~240 tokens), cut only between lines, ≤30-word overlap of whole lines | `all-MiniLM-L6-v2` silently truncates input beyond 256 tokens. 180 words keeps every chunk under that limit, so the A/B comparison uses identical chunks for both models. The overlap keeps a rule intact when it crosses a boundary. |
 | Section-title prefix | `[SHIFT POLICY] p.17 …` | "Scope" appears as a sub-heading 8 times and "Deviation/Exception" 11 times across different policies. Without the title, these chunks are indistinguishable. |
-| Vector store | FAISS `IndexFlatIP`, one index per model | 138 vectors: exact search is instant and runs in-process with no server. Comparing two models = two small index files. Chroma's metadata filtering and persistence add nothing for one static document. |
+| Vector store | FAISS `IndexFlatIP`, one index per model | ~131 vectors: exact search is instant and runs in-process with no server. Comparing two models = two small index files. Chroma's metadata filtering and persistence add nothing for one static document. |
 | Embeddings | Compare MiniLM vs bge-small (both 384-dim) | Same dimension and similar size, so the comparison isolates retrieval quality. Vectors are normalised, so inner product = cosine similarity. |
 | top-k | 4 | A chunk is ~170 words, and most answers sit in one clause. 4 chunks (~700 words) cover questions that span clauses (e.g. leave types) without flooding the prompt. |
 | Generator | Groq, `openai/gpt-oss-20b` (`reasoning_effort=low`, temperature 0) | Fast, free tier, no local GPU. Groq shut down `llama-3.1-8b-instant` for free tiers in Aug 2026; gpt-oss-20b is its recommended replacement. Set via the `GROQ_MODEL` environment variable. |

@@ -13,7 +13,7 @@ Full design, four diagrams and every design decision: **[artifacts/architecture.
 | Stage | What it does | Tools |
 |---|---|---|
 | Load + clean | Page text, tables → sentences, remove repeated header / TOC / cover | PyMuPDF |
-| Chunk | Split on the 32 TOC headings, then numbered clauses; ≤180 words, 30-word overlap; every chunk prefixed with `[SECTION] p.N` → 138 chunks | Python |
+| Chunk | Split on the 32 TOC headings, then numbered clauses; ≤180 words, cut only between lines, ≤30-word overlap; every chunk prefixed with `[SECTION] p.N` → ~131 chunks | Python |
 | Embed | Two models compared | `all-MiniLM-L6-v2`, `bge-small-en-v1.5` |
 | Store + retrieve | Exact cosine search, top-k = 4 | FAISS `IndexFlatIP` |
 | Generate | Answers only from the retrieved chunks, or says it isn't in the handbook | Groq, `openai/gpt-oss-20b` |
