@@ -93,11 +93,21 @@ def load_pages(pdf_path):
         tables = page.find_tables().tables
         boxes = [pymupdf.Rect(t.bbox) for t in tables]
 
+        # Work line by line, not block by block: PyMuPDF sometimes merges a table and
+        # the paragraphs after it into ONE block, so dropping whole blocks that touch a
+        # table would throw away real text (this lost ~470 words on pages 19-20).
         items = []  # (y position, text)
-        for x0, y0, x1, y1, text, *_ in page.get_text("blocks", sort=True):
-            r = pymupdf.Rect(x0, y0, x1, y1)
-            if not any(b.intersects(r) for b in boxes):     # skip text that belongs to a table
-                items.append((y0, text))
+        for block in page.get_text("dict", sort=True)["blocks"]:
+            if block.get("type") != 0:                      # 0 = text, 1 = image
+                continue
+            for line in block["lines"]:
+                text = "".join(span["text"] for span in line["spans"])
+                r = pymupdf.Rect(line["bbox"])
+                centre = pymupdf.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+                if not any(b.contains(centre) for b in boxes):   # skip only lines inside a table
+                    items.append((r.y0, text))
+            if items:
+                items.append((items[-1][0] + 0.01, ""))      # blank line = paragraph break
 
         for t in tables:
             rows = t.extract()
