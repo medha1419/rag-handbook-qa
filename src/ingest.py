@@ -6,7 +6,9 @@ Follows artifacts/architecture.md, "Chunking activity diagram":
   2. Section <= MAX_WORDS        -> one chunk.
      Section longer              -> split at numbered clauses (1., 4.1, a.) and pack
                                     consecutive clauses into chunks <= MAX_WORDS.
-     A single clause too long    -> sliding window of MAX_WORDS with OVERLAP_WORDS.
+     A single clause too long    -> split it between lines (never mid-line, so a
+                                    table row or sentence is never cut in half).
+     Neighbouring chunks share up to OVERLAP_WORDS words of whole lines.
   3. Prefix every chunk with "[SECTION TITLE] p.N" so chunks with generic
      sub-headings ("Scope", "Deviation") still say which policy they belong to.
   4. Embed every chunk with each model in EMBED_MODELS and save one FAISS index per model.
@@ -69,42 +71,68 @@ def split_sections(pages, headings):
 # ---------- 2. Chunks ----------
 def _clauses(lines):
     """Group lines into clauses: a new clause starts at a line like '4.1 ...'.
-    Each clause is a list of (word, page) so every chunk knows its pages."""
+    A clause is a list of lines; a line is a list of (word, page), so every chunk
+    knows its pages. Lines are never split, so a table row always stays whole."""
     units, cur = [], []
     for page, line in lines:
         if CLAUSE_START.match(line) and cur:
             units.append(cur)
             cur = []
-        cur.extend((w, page) for w in line.split())
+        words = [(w, page) for w in line.split()]
+        # Safety net: a line longer than a whole chunk is split (none in this handbook; longest is 109 words).
+        cur.extend(words[i:i + MAX_WORDS] for i in range(0, len(words), MAX_WORDS))
     if cur:
         units.append(cur)
     return units
 
 
-def _window(words):
-    """Sliding window over one clause that is longer than MAX_WORDS."""
-    step = MAX_WORDS - OVERLAP_WORDS
-    return [words[i:i + MAX_WORDS] for i in range(0, max(len(words) - OVERLAP_WORDS, 1), step)]
+def _flat(lines):
+    return [wp for line in lines for wp in line]
+
+
+def _overlap(lines):
+    """The last whole lines of a chunk, up to OVERLAP_WORDS words, to repeat at the start of the next."""
+    out = []
+    for line in reversed(lines):
+        if len(_flat(out)) + len(line) > OVERLAP_WORDS:
+            break
+        out.insert(0, line)
+    return out
 
 
 def chunk_section(section):
     """Returns a list of chunks, each a list of (word, page)."""
-    words = [wp for u in _clauses(section["lines"]) for wp in u]
-    if len(words) <= MAX_WORDS:                       # short section -> keep whole
-        return [words]
+    clauses = _clauses(section["lines"])
+    if len(_flat(l for c in clauses for l in c)) <= MAX_WORDS:   # short section -> keep whole
+        return [_flat(l for c in clauses for l in c)]
 
-    chunks, buf = [], []
-    for unit in _clauses(section["lines"]):
-        pieces = _window(unit) if len(unit) > MAX_WORDS else [unit]
-        for piece in pieces:
-            if buf and len(buf) + len(piece) > MAX_WORDS:
-                chunks.append(buf)
-                buf = buf[-OVERLAP_WORDS:]            # carry overlap into the next chunk
-                if len(buf) + len(piece) > MAX_WORDS:
+    chunks, buf = [], []          # buf = lines of the chunk being built
+
+    def flush():
+        nonlocal buf
+        chunks.append(_flat(buf))
+        buf = _overlap(buf)       # carry whole lines into the next chunk
+
+    for clause in clauses:
+        # Whole clause fits next to what we have -> pack it (prefer cutting between clauses).
+        if len(_flat(buf)) + len(_flat(clause)) <= MAX_WORDS:
+            buf += clause
+            continue
+        if buf and len(_flat(clause)) <= MAX_WORDS:
+            flush()
+            if len(_flat(buf)) + len(_flat(clause)) > MAX_WORDS:
+                buf = []
+            buf += clause
+            continue
+        # Clause too long for one chunk -> add it line by line, cutting between lines.
+        for line in clause:
+            if buf and len(_flat(buf)) + len(line) > MAX_WORDS:
+                flush()
+                if len(_flat(buf)) + len(line) > MAX_WORDS:
                     buf = []
-            buf = buf + piece
-    if buf:
-        chunks.append(buf)
+            buf.append(line)
+    if buf and (not chunks or _flat(buf) != chunks[-1][-len(_flat(buf)):]):
+        chunks.append(_flat(buf))
     return chunks
 
 
