@@ -30,9 +30,10 @@ SYSTEM_PROMPT = f"""You are an HR assistant that answers employee questions abou
 
 Rules:
 1. Use ONLY the handbook excerpts provided. Do not use outside knowledge.
-2. If the excerpts do not contain the answer, reply exactly: "{NOT_FOUND}"
+2. If the excerpts do not contain the answer, reply with exactly this sentence and nothing else: "{NOT_FOUND}"
 3. Be short and specific: give the exact numbers, limits and conditions from the text.
-4. End with the source in brackets, e.g. [SHIFT POLICY, p.17]."""
+   Treat common abbreviations as the same thing (e.g. "Sr." = "Senior", "VP" = "Vice President").
+4. When you do answer, end with the source in brackets, e.g. [SHIFT POLICY, p.17]."""
 
 
 def _load_env():
@@ -106,6 +107,12 @@ def generate(query, model_key="minilm", k=TOP_K):
       answer, sources, contexts (chunk texts, for Ragas later),
       retrieved (chunks with scores), retrieval_ms, generation_ms
     """
+    # Load the index and the embedding model BEFORE starting the timer. Loading happens
+    # once per run (seconds); the timer should measure only the search itself (milliseconds).
+    _, meta = load_index(model_key)
+    load_embedder(meta["model_name"])
+    load_chunks()
+
     t0 = time.perf_counter()
     chunks = retrieve(query, model_key, k)
     retrieval_ms = (time.perf_counter() - t0) * 1000
