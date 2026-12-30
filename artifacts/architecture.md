@@ -15,7 +15,7 @@ Source document: *Employee Handbook v2025-26* — 54 pages, ~17,800 words, 32 TO
 
 ```mermaid
 flowchart TB
-    subgraph ING["① Offline ingestion — runs once per embedding model (load_clean.py, ingest.py)"]
+    subgraph ING["① Ingestion — embeds only NEW chunks; unchanged ones are skipped (loader.py, chunker.py, ingest.py)"]
         direction LR
         PDF[/"Employee Handbook<br/>v2025-26 PDF, 54 pages"/] --> LOAD["Loader<br/>PyMuPDF text +<br/>find_tables()"]
         LOAD --> CLEAN["Cleaner<br/>drop page header/footer,<br/>TOC page, cover table"]
@@ -24,7 +24,7 @@ flowchart TB
         SPLIT --> EMB1["Embedding model<br/>A: all-MiniLM-L6-v2<br/>B: bge-small-en-v1.5"]
     end
 
-    EMB1 --> VS[("FAISS IndexFlatIP x 2<br/>~131 vectors each<br/>+ chunks.json")]
+    EMB1 --> VS[("Persistent FAISS store x 2<br/>IndexIDMap2(IndexFlatIP)<br/>vectors stored by chunk ID<br/>+ chunks.json, on disk")]
 
     subgraph QRY["② Online query — generate(query, model) (rag.py)"]
         direction LR
@@ -63,7 +63,7 @@ flowchart TD
     D --> I["Prefix every chunk with<br/>'[SECTION TITLE] p.N'"]
     G --> I
     H --> I
-    I --> J(["Neighbours share ≤30 words<br/>of whole lines<br/>→ ~131 chunks → chunks.json"])
+    I --> J(["Neighbours share ≤30 words<br/>of whole lines<br/>→ ~131 chunks, each with<br/>a stable text-hash ID"])
 ```
 
 ---
@@ -76,8 +76,7 @@ sequenceDiagram
     actor U as Employee
     participant G as generate()
     participant E as Embedding model (A or B)
-    participant V as FAISS index (A or B)
-    participant M as chunks.json
+    participant V as VectorStore (A or B):<br/>FAISS index + chunks.json
     participant L as Groq LLM
 
     U->>G: query, model
@@ -85,9 +84,8 @@ sequenceDiagram
     G->>E: encode(query)
     E-->>G: 384-dim vector (normalised)
     G->>V: search(vector, k=4)
-    V-->>G: 4 chunk ids + cosine scores
-    G->>M: look up ids
-    M-->>G: chunk text + section + page
+    Note over V: FAISS finds the 4 closest IDs,<br/>chunks.json gives their text
+    V-->>G: 4 chunks: text, section, page, score
     Note over G: stop retrieval timer
     Note over G: start generation timer
     G->>L: system rule + 4 chunks + query
@@ -102,55 +100,77 @@ sequenceDiagram
 
 ```mermaid
 classDiagram
-    direction LR
+    direction TB
 
-    class load_clean {
-        +load_pages(pdf_path) list
-        +find_repeated_lines(pages) set
-        +is_toc_page(text) bool
-        +tables_to_text(page) str
-        +clean_page(text, repeated) str
-        +load_and_clean(pdf_path) list
+    class config {
+        <<settings module>>
+        MAX_WORDS = 180
+        OVERLAP_WORDS = 30
+        EMBED_MODELS
+        TOP_K = 4
+        GROQ_MODEL
+        SYSTEM_PROMPT
     }
 
-    class ingest {
-        +MAX_WORDS : int = 180
-        +OVERLAP_WORDS : int = 30
-        +EMBED_MODELS : dict
-        +split_sections(pages) list
-        +chunk_section(section) list
-        +embed_chunks(chunks, model) ndarray
-        +build_index(vectors) faiss.Index
-        +save(index, chunks, model)
+    class HandbookLoader {
+        +pdf_path
+        +load() pages
+        +toc_headings() list
+        +save()
+        -_read_pages()
+        -_table_to_sentences(rows)
+        -_find_repeated_lines(pages)
+        -_clean_page(text)
     }
 
-    class rag {
-        +TOP_K : int = 4
-        +GROQ_MODEL : str
-        +load_index(model) faiss.Index
-        +retrieve(query, model, k) list
-        +build_prompt(query, chunks) str
-        +generate(query, model) dict
+    class Chunker {
+        +max_words
+        +overlap_words
+        +chunk(pages, headings) chunks
+        +split_sections(pages, headings)
+        -_chunk_section(section)
     }
 
-    class evaluate {
-        +JUDGE_MODEL : str
-        +load_questions(path) list
-        +run_batch(questions, model) DataFrame
-        +score_with_ragas(df) DataFrame
-        +compare_models() DataFrame
+    class Embedder {
+        +model_key
+        +embed_documents(texts) vectors
+        +embed_query(text) vector
     }
 
-    class plots {
-        +plot_latency(df)
-        +plot_metrics_by_model(df)
+    class VectorStore {
+        +model_key
+        +load()
+        +save()
+        +add(chunks, vectors)
+        +delete(ids)
+        +search(vector, k) chunks
     }
 
-    load_clean <.. ingest : uses
-    ingest ..> rag : FAISS indexes + chunks.json
-    rag <.. evaluate : calls generate()
-    evaluate ..> plots : results.csv
+    class IngestionPipeline {
+        +build_chunks() chunks
+        +sync(model_key) counts
+        +add_text(text, section)
+        +delete_ids(ids)
+    }
+
+    class RAGPipeline {
+        +model_key
+        +top_k
+        +retrieve(query) chunks
+        +build_prompt(query, chunks)
+        +call_llm(messages) answer
+        +generate(query) result
+    }
+
+    IngestionPipeline --> HandbookLoader : uses
+    IngestionPipeline --> Chunker : uses
+    IngestionPipeline --> Embedder : embeds new chunks
+    IngestionPipeline --> VectorStore : add / delete
+    RAGPipeline --> Embedder : embeds the question
+    RAGPipeline --> VectorStore : search
 ```
+
+Every class reads its settings from `config.py`; no numbers are hard-coded in the classes.
 
 ---
 
@@ -164,7 +184,9 @@ classDiagram
 | Chunk boundaries | Section first (32 TOC headings), then numbered clauses | Section lengths vary from 61 to 2,603 words (median 266). One fixed window would cut short policies in half and mix two policies in one chunk. Policies are written as numbered clauses, which are natural break points. |
 | Chunk size | ≤180 words (~240 tokens), cut only between lines, ≤30-word overlap of whole lines | `all-MiniLM-L6-v2` silently truncates input beyond 256 tokens. 180 words keeps every chunk under that limit, so the A/B comparison uses identical chunks for both models. The overlap keeps a rule intact when it crosses a boundary. |
 | Section-title prefix | `[SHIFT POLICY] p.17 …` | "Scope" appears as a sub-heading 8 times and "Deviation/Exception" 11 times across different policies. Without the title, these chunks are indistinguishable. |
-| Vector store | FAISS `IndexFlatIP`, one index per model | ~131 vectors: exact search is instant and runs in-process with no server. Comparing two models = two small index files. Chroma's metadata filtering and persistence add nothing for one static document. |
+| Vector store | FAISS `IndexIDMap2(IndexFlatIP)`, one persistent store per model | ~131 vectors: exact search is instant and runs in-process with no server. Comparing two models = two small index files. `IndexIDMap2` stores each vector under the chunk's own ID, so single chunks can be added or deleted without rebuilding. Every change is saved to disk immediately (atomic write), so the index survives restarts. |
+| Chunk IDs | First 15 hex digits of the SHA-1 hash of the chunk's text | The same text always gets the same ID. When ingestion runs again, unchanged chunks are recognised as already indexed and are **not embedded again**: only new chunks are embedded, and chunks no longer in the handbook are deleted. Hand-added chunks are marked `manual` and kept. |
+| Code structure | One class per responsibility; all settings in `config.py` | Loader, Chunker, Embedder, VectorStore, IngestionPipeline, RAGPipeline. An experiment (chunk size, model, k) is a one-line change in `config.py`. |
 | Embeddings | Compare MiniLM vs bge-small (both 384-dim) | Same dimension and similar size, so the comparison isolates retrieval quality. Vectors are normalised, so inner product = cosine similarity. |
 | top-k | 4 | A chunk is ~170 words, and most answers sit in one clause. 4 chunks (~700 words) cover questions that span clauses (e.g. leave types) without flooding the prompt. |
 | Generator | Groq, `openai/gpt-oss-20b` (`reasoning_effort=low`, temperature 0) | Fast, free tier, no local GPU. Groq shut down `llama-3.1-8b-instant` for free tiers in Aug 2026; gpt-oss-20b is its recommended replacement. Set via the `GROQ_MODEL` environment variable. |
